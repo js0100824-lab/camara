@@ -27,12 +27,16 @@
   .hide { display:none !important; }
   .stage { max-height:70vh; }
   .stage.full { max-height:none; }
+  /* Orientación manual de la vista previa */
+  .stage.portrait { aspect-ratio:9/16; width:min(100%, calc(70vh * 9 / 16)); margin:0 auto; }
+  .stage.full, .stage:fullscreen { aspect-ratio:auto !important; width:100% !important; max-height:none !important; margin:0 !important; }
   @media (orientation:landscape) and (max-height:600px) {
     .app { max-width:none; }
     #hostUI { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,1fr); gap:10px; align-items:start; }
     #hostUI > * { grid-column:2; margin-top:0 !important; }
     #hostUI > h1 { grid-column:1 / -1; }
     #hostUI > #hostStage { grid-column:1; grid-row:2 / span 8; max-height:calc(100vh - 80px); width:100%; margin:0 auto; }
+    #hostUI > #hostStage.portrait { width:min(100%, calc((100vh - 80px) * 9 / 16)); }
     button { padding:10px; font-size:.9rem; }
   }
   input[type=text] { width:100%; padding:10px; border-radius:10px; border:0; background:#0e0f13; color:#fff; font-size:1rem; margin:6px 0; }
@@ -65,6 +69,9 @@
     <div class="row" style="margin-top:8px">
       <button id="btnMic" disabled>🎤 Micrófono: ON</button>
       <button id="btnFull" disabled>⛶ Pantalla completa</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnOrient">📱 Orientación: Vertical</button>
     </div>
     <div class="row" style="margin-top:8px">
       <button id="btnKey" disabled>🟩 Fondo en OBS: Normal</button>
@@ -348,11 +355,20 @@ function startHost() {
   updateLink();
   const setBtns = on => { ["btnFlip","btnMic","btnFull","btnKey","btnSound","btnStop"].forEach(i => $(i).disabled = !on); $("btnStart").disabled = on; };
 
-  const dims = () => innerWidth >= innerHeight ? { w: 1920, h: 1080 } : { w: 1080, h: 1920 };
+  // Orientación: null = automática (según el teléfono); "h" / "v" = elegida con el botón
+  let orient = null;
+  const isLand = () => orient ? orient === "h" : innerWidth >= innerHeight;
+  const dims = () => isLand() ? { w: 1920, h: 1080 } : { w: 1080, h: 1920 };
+  const paintOrient = () => {
+    const land = isLand();
+    $("hostStage").classList.toggle("portrait", !land);
+    $("btnOrient").textContent = "📱 Orientación: " + (land ? "Horizontal" : "Vertical");
+  };
+  paintOrient();
 
   async function getStream() {
     return navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: facing }, width: { ideal: dims().w }, height: { ideal: dims().h }, frameRate: { ideal: 30 } },
+      video: { facingMode: { ideal: facing }, width: { ideal: dims().w }, height: { ideal: dims().h }, aspectRatio: { ideal: dims().w / dims().h }, frameRate: { ideal: 30 } },
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
     });
   }
@@ -441,13 +457,39 @@ function startHost() {
   // Al girar el teléfono, la captura cambia sola entre vertical y horizontal
   let rotTimer;
   const onRotate = () => {
+    if (orient) return;               // orientación elegida a mano: no cambiar sola
     clearTimeout(rotTimer);
     rotTimer = setTimeout(async () => {
-      const t = stream?.getVideoTracks()[0]; if (!t) return;
-      const d = dims();
-      try { await t.applyConstraints({ width: { ideal: d.w }, height: { ideal: d.h } }); } catch {}
-      applyFit();
+      paintOrient();
+      await applyOrientation();
     }, 350);
+  };
+
+  // Aplica la orientación a la cámara; si la cámara no obedece, la reabre
+  async function applyOrientation() {
+    const t = stream?.getVideoTracks()[0]; if (!t) { applyFit(); return; }
+    const d = dims(), land = isLand();
+    try { await t.applyConstraints({ width: { ideal: d.w }, height: { ideal: d.h }, aspectRatio: { ideal: d.w / d.h } }); } catch {}
+    const st = t.getSettings();
+    if (st.width && st.height && (st.width >= st.height) !== land) {
+      try {
+        t.stop();
+        const ns = await getStream();
+        const nv = ns.getVideoTracks()[0];
+        ns.getAudioTracks().forEach(a => a.stop());
+        stream.getVideoTracks().forEach(v => stream.removeTrack(v));
+        stream.addTrack(nv);
+        setOutVideo(nv);
+      } catch (e) { msg("No se pudo cambiar la orientación: " + e.message); }
+    }
+    applyFit();
+  }
+
+  $("btnOrient").onclick = async () => {
+    orient = isLand() ? "v" : "h";
+    paintOrient();
+    await applyOrientation();
+    msg("Orientación: " + (isLand() ? "horizontal (16:9)" : "vertical (9:16)") + ". Se mantiene aunque gires el teléfono.");
   };
   addEventListener("resize", onRotate);
   addEventListener("orientationchange", onRotate);
