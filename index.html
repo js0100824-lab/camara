@@ -195,6 +195,8 @@ async function startViewer(room) {
   const DEF = { thr: 0.5, soft: 0.2, blur: 3, stab: 0.35, color: "#00ff00" };
   const cfg = { ...DEF };
   let errShown = false, okShown = false;
+  const fc = document.createElement("canvas"), fctx = fc.getContext("2d", { willReadFrequently: true });
+  let emptyN = 0, rawMode = false;
   let loopOn = false, cur = "", seg = null, img = null, prev = null, loading = false, lastCT = -1, lastRun = 0;
 
   async function loadSeg() {
@@ -220,10 +222,15 @@ async function startViewer(room) {
       const w = video.videoWidth, h = video.videoHeight, sc = Math.min(1, 1920 / Math.max(w, h));
       const cw = Math.round(w * sc), ch = Math.round(h * sc);
       if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+      const fs2 = Math.min(1, 512 / Math.max(w, h)), fw = Math.round(w * fs2), fh = Math.round(h * fs2);
+      if (fc.width !== fw || fc.height !== fh) { fc.width = fw; fc.height = fh; }
+      fctx.drawImage(video, 0, 0, fw, fh);
       try {
-        seg.segmentForVideo(video, performance.now(), r => {
+        seg.segmentForVideo(fc, performance.now(), r => {
           if (!r.confidenceMasks?.length) throw new Error("el modelo no devolvió máscara");
           const m = r.confidenceMasks[r.confidenceMasks.length - 1], d = m.getAsFloat32Array();
+          let mx = 0; for (let i = 0; i < d.length; i += 7) if (d[i] > mx) mx = d[i];
+          emptyN = mx === 0 ? emptyN + 1 : 0;   // máscara exactamente en cero = el modelo no está viendo nada (típico de WebGL roto en OBS)
           if (!img || mc.width !== m.width || mc.height !== m.height) {
             mc.width = m.width; mc.height = m.height; img = mctx.createImageData(m.width, m.height); prev = null;
           }
@@ -236,7 +243,11 @@ async function startViewer(room) {
           mctx.putImageData(img, 0, 0);
         });
       } catch (e) { if (!errShown) { errShown = true; report("Recorte: error — " + (e.message || e)); } }
-      if (img) {
+      if (emptyN >= 30 && !rawMode) {
+        rawMode = true; cv.style.display = "none"; video.style.opacity = 1;
+        report("Recorte no funciona en este navegador (máscara vacía). Mostrando video normal.");
+      } else if (emptyN === 0 && rawMode) { rawMode = false; cv.style.display = "block"; video.style.opacity = 0.01; }
+      if (img && !rawMode) {
         cctx.globalCompositeOperation = "source-over";
         cctx.clearRect(0, 0, cv.width, cv.height);
         cctx.drawImage(video, 0, 0, cv.width, cv.height);
