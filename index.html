@@ -195,7 +195,7 @@ async function startViewer(room) {
   const DEF = { thr: 0.5, soft: 0.2, blur: 3, stab: 0.35, color: "#00ff00" };
   const cfg = { ...DEF };
   let errShown = false, okShown = false;
-  let loopOn = false, cur = "", seg = null, img = null, prev = null, loading = false;
+  let loopOn = false, cur = "", seg = null, img = null, prev = null, loading = false, lastCT = -1, lastRun = 0;
 
   async function loadSeg() {
     if (seg) return;
@@ -213,7 +213,10 @@ async function startViewer(room) {
 
   function loop() {
     if (!cur) { loopOn = false; return; }
-    if (video.readyState >= 2 && video.videoWidth) {
+    const nowT = performance.now();
+    const fresh = video.currentTime !== lastCT || nowT - lastRun > 250;   // procesa solo cuadros nuevos (o al menos cada 250 ms)
+    if (video.readyState >= 2 && video.videoWidth && fresh) {
+      lastCT = video.currentTime; lastRun = nowT;
       const w = video.videoWidth, h = video.videoHeight, sc = Math.min(1, 1920 / Math.max(w, h));
       const cw = Math.round(w * sc), ch = Math.round(h * sc);
       if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
@@ -245,11 +248,12 @@ async function startViewer(room) {
           cctx.globalCompositeOperation = "destination-over";
           cctx.fillStyle = cfg.color; cctx.fillRect(0, 0, cv.width, cv.height);
         }
-        if (cv.style.display === "none") { cv.style.display = "block"; video.style.opacity = 0; }
+        if (cv.style.display === "none") { cv.style.display = "block"; video.style.opacity = 0.01; }   // no 0: OBS deja de actualizar un video totalmente transparente
+
         if (!okShown) { okShown = true; report("Recorte activo (" + cur + ")"); }
       }
     }
-    if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(loop); else requestAnimationFrame(loop);
+    requestAnimationFrame(loop);   // rAF en vez de requestVideoFrameCallback: en OBS ese callback deja de dispararse con el video oculto
   }
 
   async function setMode(m) {
