@@ -24,6 +24,16 @@
   .card b { color:var(--txt); }
   select { width:100%; padding:12px; border-radius:12px; border:0; background:var(--card); color:var(--txt); font-size:1rem; }
   .hide { display:none !important; }
+  .stage { max-height:70vh; }
+  .stage.full { max-height:none; }
+  @media (orientation:landscape) and (max-height:600px) {
+    .app { max-width:none; }
+    #hostUI { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,1fr); gap:10px; align-items:start; }
+    #hostUI > * { grid-column:2; margin-top:0 !important; }
+    #hostUI > h1 { grid-column:1 / -1; }
+    #hostUI > #hostStage { grid-column:1; grid-row:2 / span 8; max-height:calc(100vh - 80px); width:100%; margin:0 auto; }
+    button { padding:10px; font-size:.9rem; }
+  }
   /* Modo visor (OBS) */
   body.viewer .app { max-width:none; padding:0; height:100vh; }
   body.viewer .stage { border-radius:0; aspect-ratio:auto; flex:1; }
@@ -47,6 +57,12 @@
     <div class="row" style="margin-top:8px">
       <button id="btnMic" disabled>🎤 Micrófono: ON</button>
       <button id="btnFull" disabled>⛶ Pantalla completa</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnLand" disabled>📱↔ Poner en horizontal</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnKey" disabled>🟩 Fondo verde automático: OFF</button>
     </div>
     <div class="row" style="margin-top:8px">
       <button id="btnSound" disabled>🔈 Escuchar en el teléfono: OFF</button>
@@ -162,9 +178,89 @@ function startHost() {
   let stream = null, facing = "environment", micOn = true, room = null, wake = null;
   const peers = new Map();
   let unsubViewers = null;
+  let out = null; // lo que se envía y se ve en la vista previa (cámara normal o recortada)
+
+  // ---- Recorte de fondo (IA en el propio teléfono) ----
+  const procVideo = document.createElement("video");
+  procVideo.muted = true; procVideo.playsInline = true;
+  procVideo.style.cssText = "position:fixed;width:2px;height:2px;opacity:0;pointer-events:none;left:0;top:0";
+  document.body.appendChild(procVideo);
+  const keyCanvas = document.createElement("canvas"), kctx = keyCanvas.getContext("2d");
+  const maskCanvas = document.createElement("canvas"), mctx = maskCanvas.getContext("2d");
+  let maskImg = null, segmenter = null, canvasTrack = null, keyOn = false;
+  const GREEN = "#00ff00";
+
+  async function loadSegmenter() {
+    if (segmenter) return;
+    const V = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+    const { ImageSegmenter, FilesetResolver } = await import(V + "/vision_bundle.mjs");
+    const fileset = await FilesetResolver.forVisionTasks(V + "/wasm");
+    const opts = d => ({
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite", delegate: d },
+      runningMode: "VIDEO", outputConfidenceMasks: true, outputCategoryMask: false
+    });
+    try { segmenter = await ImageSegmenter.createFromOptions(fileset, opts("GPU")); }
+    catch { segmenter = await ImageSegmenter.createFromOptions(fileset, opts("CPU")); }
+  }
+
+  function sizeKeyCanvas() {
+    const w = procVideo.videoWidth, h = procVideo.videoHeight;
+    if (!w) return false;
+    const sc = Math.min(1, 1280 / Math.max(w, h));
+    const cw = Math.round(w * sc), ch = Math.round(h * sc);
+    if (keyCanvas.width !== cw || keyCanvas.height !== ch) { keyCanvas.width = cw; keyCanvas.height = ch; }
+    return true;
+  }
+
+  function keyFrame() {
+    if (!keyOn) return;
+    if (procVideo.readyState >= 2 && sizeKeyCanvas()) {
+      try {
+        segmenter.segmentForVideo(procVideo, performance.now(), r => {
+          const m = r.confidenceMasks[r.confidenceMasks.length - 1];
+          const data = m.getAsFloat32Array();
+          if (!maskImg || maskCanvas.width !== m.width || maskCanvas.height !== m.height) {
+            maskCanvas.width = m.width; maskCanvas.height = m.height;
+            maskImg = mctx.createImageData(m.width, m.height);
+          }
+          const px = maskImg.data;
+          for (let i = 0; i < data.length; i++) {
+            let a = (data[i] - 0.3) / 0.4; a = a < 0 ? 0 : a > 1 ? 1 : a; a = a * a * (3 - 2 * a);
+            const j = i * 4; px[j] = px[j+1] = px[j+2] = 255; px[j+3] = a * 255;
+          }
+          mctx.putImageData(maskImg, 0, 0);
+        });
+      } catch {}
+      if (maskImg) {
+        const W = keyCanvas.width, H = keyCanvas.height;
+        kctx.globalCompositeOperation = "source-over";
+        kctx.clearRect(0, 0, W, H);
+        kctx.drawImage(procVideo, 0, 0, W, H);
+        kctx.globalCompositeOperation = "destination-in";
+        kctx.drawImage(maskCanvas, 0, 0, W, H);
+        kctx.globalCompositeOperation = "destination-over";
+        kctx.fillStyle = GREEN; kctx.fillRect(0, 0, W, H);
+      }
+    }
+    if (procVideo.requestVideoFrameCallback) procVideo.requestVideoFrameCallback(keyFrame);
+    else requestAnimationFrame(keyFrame);
+  }
+
+  // Cambia la pista de video que se ve y se envía a OBS
+  function setOutVideo(track) {
+    out.getVideoTracks().forEach(t => out.removeTrack(t));
+    out.addTrack(track);
+    peers.forEach(pc => pc.getSenders().find(s => s.track?.kind === "video")?.replaceTrack(track));
+    preview.srcObject = out;
+  }
+
+  function stopKey() {
+    keyOn = false; canvasTrack?.stop(); canvasTrack = null;
+    $("btnKey").textContent = "🟩 Fondo verde automático: OFF";
+  }
 
   const msg = t => $("msg").textContent = t;
-  const setBtns = on => { ["btnFlip","btnMic","btnFull","btnSound","btnStop"].forEach(i => $(i).disabled = !on); $("btnStart").disabled = on; };
+  const setBtns = on => { ["btnFlip","btnMic","btnFull","btnLand","btnKey","btnSound","btnStop"].forEach(i => $(i).disabled = !on); $("btnStart").disabled = on; };
 
   async function getStream() {
     return navigator.mediaDevices.getUserMedia({
@@ -177,7 +273,9 @@ function startHost() {
     try {
       stream = await getStream();
     } catch (e) { return msg("No se pudo acceder a la cámara/micrófono: " + e.message + " (la página debe abrirse con HTTPS)."); }
-    preview.srcObject = stream;
+    out = new MediaStream([stream.getVideoTracks()[0], ...stream.getAudioTracks()]);
+    preview.srcObject = out;
+    procVideo.srcObject = new MediaStream([stream.getVideoTracks()[0]]);
     stream.getAudioTracks().forEach(t => t.enabled = micOn);
     $("hostBadge").textContent = "🔴 EN VIVO"; $("hostBadge").classList.add("live");
     setBtns(true);
@@ -203,7 +301,7 @@ function startHost() {
     if (!data.offer || peers.has(id)) return;
     const pc = new RTCPeerConnection(ICE);
     peers.set(id, pc);
-    stream.getTracks().forEach(t => pc.addTrack(t, stream));
+    out.getTracks().forEach(t => pc.addTrack(t, out));
     const vRef = vSnap.ref;
     pc.onicecandidate = e => { if (e.candidate) addDoc(collection(vRef, "hostCandidates"), e.candidate.toJSON()); };
     pc.onconnectionstatechange = () => {
@@ -229,8 +327,8 @@ function startHost() {
       ns.getAudioTracks().forEach(t => t.stop()); // mantenemos el micrófono original
       stream.getVideoTracks().forEach(t => stream.removeTrack(t));
       stream.addTrack(nv);
-      peers.forEach(pc => pc.getSenders().find(s => s.track?.kind === "video")?.replaceTrack(nv));
-      preview.srcObject = stream;
+      procVideo.srcObject = new MediaStream([nv]); procVideo.play().catch(()=>{});
+      if (!keyOn) setOutVideo(nv);
     } catch (e) { msg("No se pudo cambiar de cámara: " + e.message); }
   };
 
@@ -238,6 +336,46 @@ function startHost() {
     micOn = !micOn;
     stream.getAudioTracks().forEach(t => t.enabled = micOn);
     $("btnMic").textContent = "🎤 Micrófono: " + (micOn ? "ON" : "OFF");
+  };
+
+  // La vista previa toma la proporción real del video (vertical u horizontal)
+  const fitStage = () => {
+    if (preview.videoWidth) $("hostStage").style.aspectRatio = preview.videoWidth + " / " + preview.videoHeight;
+  };
+  preview.addEventListener("loadedmetadata", fitStage);
+  preview.addEventListener("resize", fitStage);
+
+  // Poner en horizontal: pantalla completa + bloqueo de orientación (Android/Chrome)
+  $("btnLand").onclick = async () => {
+    const st = $("hostStage");
+    try { await st.requestFullscreen?.({ navigationUI: "hide" }); } catch {}
+    if (!document.fullscreenElement) st.classList.add("full");
+    try {
+      await screen.orientation.lock("landscape");
+      msg("Modo horizontal activado. Para salir toca ⛶ o gira el teléfono.");
+    } catch {
+      msg("Tu teléfono no permite bloquear la orientación (iPhone). Desactiva el bloqueo de rotación y gira el teléfono a horizontal.");
+    }
+  };
+
+  $("btnKey").onclick = async () => {
+    if (keyOn) { stopKey(); setOutVideo(stream.getVideoTracks()[0]); return msg("Fondo verde desactivado."); }
+    $("btnKey").disabled = true;
+    msg("Cargando el recorte de fondo (la primera vez tarda unos segundos)…");
+    try {
+      await loadSegmenter();
+      procVideo.srcObject = new MediaStream([stream.getVideoTracks()[0]]);
+      await procVideo.play().catch(()=>{});
+      for (let i = 0; i < 50 && !procVideo.videoWidth; i++) await new Promise(r => setTimeout(r, 100));
+      sizeKeyCanvas();
+      kctx.fillStyle = GREEN; kctx.fillRect(0, 0, keyCanvas.width, keyCanvas.height);
+      canvasTrack = keyCanvas.captureStream(30).getVideoTracks()[0];
+      keyOn = true; keyFrame();
+      setOutVideo(canvasTrack);
+      $("btnKey").textContent = "🟩 Fondo verde automático: ON";
+      msg("Fondo verde activo. En OBS agrega el filtro “Clave cromática” (verde) a la fuente.");
+    } catch (e) { msg("No se pudo activar el recorte: " + e.message); }
+    $("btnKey").disabled = false;
   };
 
   // Escuchar el audio en el propio teléfono (usa audífonos para evitar eco)
@@ -251,7 +389,7 @@ function startHost() {
   // Pantalla completa (con respaldo para iPhone)
   $("btnFull").onclick = async () => {
     const st = $("hostStage");
-    if (st.classList.contains("full")) return exitFull();
+    if (st.classList.contains("full") || document.fullscreenElement) return exitFull();
     try { await st.requestFullscreen?.({ navigationUI: "hide" }); }
     catch {}
     if (!document.fullscreenElement) {
@@ -273,7 +411,7 @@ function startHost() {
   };
 
   $("btnStop").onclick = async () => {
-    unsubViewers?.();
+    unsubViewers?.(); stopKey(); procVideo.srcObject = null;
     peers.forEach((_, id) => closePeer(id));
     stream?.getTracks().forEach(t => t.stop());
     preview.srcObject = null; preview.muted = true; $("btnSound").textContent = "🔈 Escuchar en el teléfono: OFF"; wake?.release?.(); exitFull();
