@@ -35,6 +35,12 @@
     #hostUI > #hostStage { grid-column:1; grid-row:2 / span 8; max-height:calc(100vh - 80px); width:100%; margin:0 auto; }
     button { padding:10px; font-size:.9rem; }
   }
+  input[type=text] { width:100%; padding:10px; border-radius:10px; border:0; background:#0e0f13; color:#fff; font-size:1rem; margin:6px 0; }
+  #gear { position:absolute; top:10px; right:10px; z-index:20; min-width:0; flex:none; width:44px; height:44px; padding:0; border-radius:50%; background:rgba(0,0,0,.6); color:#fff; font-size:1.3rem; }
+  #panel { position:absolute; top:60px; right:10px; z-index:20; width:min(300px,90vw); max-height:80vh; overflow:auto; background:rgba(20,22,28,.95); border-radius:14px; padding:14px; font-size:.85rem; display:flex; flex-direction:column; gap:10px; }
+  #panel h3 { margin:0; font-size:1rem; }
+  #panel label { display:flex; flex-direction:column; gap:4px; color:var(--mut); }
+  #panel input[type=range] { width:100%; }
   /* Modo visor (OBS) */
   body.viewer .app { max-width:none; padding:0; height:100vh; }
   body.viewer .stage { border-radius:0; aspect-ratio:auto; flex:1; }
@@ -42,6 +48,7 @@
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="ac" color-interpolation-filters="sRGB"><feColorMatrix id="acm" type="matrix" values="1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 5 -2"/></filter></svg>
 <div class="app">
 
   <!-- ============ TRANSMISOR ============ -->
@@ -60,9 +67,6 @@
       <button id="btnFull" disabled>⛶ Pantalla completa</button>
     </div>
     <div class="row" style="margin-top:8px">
-      <button id="btnLand" disabled>📱↔ Poner en horizontal</button>
-    </div>
-    <div class="row" style="margin-top:8px">
       <button id="btnKey" disabled>🟩 Fondo en OBS: Normal</button>
     </div>
     <div class="row" style="margin-top:8px">
@@ -71,7 +75,9 @@
     <div class="row" style="margin-top:8px">
       <button id="btnStop" disabled>⏹ Detener</button>
     </div>
-    <div class="card hide" id="linkBox" style="margin-top:12px">
+    <div class="card" id="linkBox" style="margin-top:12px">
+      Nombre de la sala (el enlace queda fijo mientras no lo cambies):
+      <input type="text" id="roomName" autocapitalize="off" autocomplete="off" spellcheck="false">
       Enlace para OBS / otros dispositivos:<br>
       <b id="viewerLink"></b>
       <div class="row" style="margin-top:8px"><button id="btnCopy">📋 Copiar enlace</button></div>
@@ -152,6 +158,7 @@ async function startViewer(room) {
   await setDoc(vRef, { offer: { type: offer.type, sdp: offer.sdp }, created: serverTimestamp() });
 
   onSnapshot(vRef, async snap => {
+    if (!snap.exists()) { location.reload(); return; }   // la sala se reinició: volver a conectar
     const d = snap.data();
     if (d?.answer && !pc.currentRemoteDescription) await pc.setRemoteDescription(d.answer);
   });
@@ -177,6 +184,10 @@ async function startViewer(room) {
   video.after(cv);
   const cctx = cv.getContext("2d");
   const mc = document.createElement("canvas"), mctx = mc.getContext("2d");
+  const report = t => { badge.textContent = t; updateDoc(vRef, { status: t }).catch(()=>{}); };
+  const DEF = { thr: 0.5, soft: 0.2, blur: 3, stab: 0.35, color: "#00ff00" };
+  const cfg = { ...DEF };
+  let errShown = false, okShown = false;
   let loopOn = false, cur = "", seg = null, img = null, prev = null, loading = false;
 
   async function loadSeg() {
@@ -186,8 +197,7 @@ async function startViewer(room) {
     const fs = await FilesetResolver.forVisionTasks(V + "/wasm");
     const o = d => ({ baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite", delegate: d },
       runningMode: "VIDEO", outputConfidenceMasks: true, outputCategoryMask: false });
-    try { seg = await ImageSegmenter.createFromOptions(fs, o("GPU")); }
-    catch { seg = await ImageSegmenter.createFromOptions(fs, o("CPU")); }
+    seg = await ImageSegmenter.createFromOptions(fs, o("CPU"));
   }
 
   function paint(bg) {
@@ -202,6 +212,7 @@ async function startViewer(room) {
       if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
       try {
         seg.segmentForVideo(video, performance.now(), r => {
+          if (!r.confidenceMasks?.length) throw new Error("el modelo no devolvió máscara");
           const m = r.confidenceMasks[r.confidenceMasks.length - 1], d = m.getAsFloat32Array();
           if (!img || mc.width !== m.width || mc.height !== m.height) {
             mc.width = m.width; mc.height = m.height; img = mctx.createImageData(m.width, m.height); prev = null;
@@ -209,24 +220,26 @@ async function startViewer(room) {
           if (!prev) prev = new Float32Array(d.length);
           const px = img.data;
           for (let i = 0; i < d.length; i++) {
-            const v = prev[i] = prev[i] * 0.35 + d[i] * 0.65;          // suaviza el parpadeo
-            let a = (v - 0.3) / 0.4; a = a < 0 ? 0 : a > 1 ? 1 : a; a = a * a * (3 - 2 * a);
-            const j = i * 4; px[j] = px[j+1] = px[j+2] = 255; px[j+3] = a * 255;
+            const v = prev[i] = prev[i] * cfg.stab + d[i] * (1 - cfg.stab);   // estabilidad
+            const j = i * 4; px[j] = px[j+1] = px[j+2] = 255; px[j+3] = v * 255;
           }
           mctx.putImageData(img, 0, 0);
         });
-      } catch {}
+      } catch (e) { if (!errShown) { errShown = true; report("Recorte: error — " + (e.message || e)); } }
       if (img) {
         cctx.globalCompositeOperation = "source-over";
         cctx.clearRect(0, 0, cv.width, cv.height);
         cctx.drawImage(video, 0, 0, cv.width, cv.height);
         cctx.globalCompositeOperation = "destination-in";
+        cctx.filter = "blur(" + cfg.blur + "px) url(#ac)";   // suaviza el contorno y vuelve a endurecerlo
         cctx.drawImage(mc, 0, 0, cv.width, cv.height);
+        cctx.filter = "none";
         if (cur === "verde") {
           cctx.globalCompositeOperation = "destination-over";
-          cctx.fillStyle = "#00ff00"; cctx.fillRect(0, 0, cv.width, cv.height);
+          cctx.fillStyle = cfg.color; cctx.fillRect(0, 0, cv.width, cv.height);
         }
         if (cv.style.display === "none") { cv.style.display = "block"; video.style.opacity = 0; }
+        if (!okShown) { okShown = true; report("Recorte activo (" + cur + ")"); }
       }
     }
     if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(loop); else requestAnimationFrame(loop);
@@ -241,14 +254,59 @@ async function startViewer(room) {
     if (!was) {
       if (loading) return;
       loading = true;
-      try { await loadSeg(); } catch (e) { console.error(e); cur = ""; loading = false; return; }
+      report("Recorte: cargando modelo…");
+      try { await loadSeg(); } catch (e) { console.error(e); report("Recorte: no cargó el modelo — " + (e.message || e)); cur = ""; loading = false; return; }
       loading = false;
       if (cur && !loopOn) { loopOn = true; loop(); }
     }
   }
+  const roomRef = doc(db, "rooms", room);
   const forced = params.get("key");
+  const inOBS = !!window.obsstudio && params.get("panel") !== "1";   // en OBS no se muestran ajustes ni etiqueta
+  if (inOBS) badge.classList.add("hide");
+  const acm = document.getElementById("acm");
+  const applyFilter = () => {
+    const k = 1 / cfg.soft, o = (cfg.thr - cfg.soft / 2) / cfg.soft;
+    acm.setAttribute("values", "1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 " + k + " " + (-o));
+  };
+  applyFilter();
+  const IDS = ["thr", "soft", "blur", "stab"];
+  let panelBusy = false, busyT, saveT;
+  const $p = i => document.getElementById("p_" + i);
+  const syncUI = () => {
+    if (panelBusy || inOBS) return;
+    IDS.forEach(i => $p(i).value = cfg[i]); $p("color").value = cfg.color; $p("mode").value = cur;
+  };
+  const save = () => { clearTimeout(saveT); saveT = setTimeout(() => setDoc(roomRef, { cfg }, { merge: true }).catch(()=>{}), 300); };
+  const touch = () => { panelBusy = true; clearTimeout(busyT); busyT = setTimeout(() => panelBusy = false, 800); };
+
+  if (!inOBS) {
+    const gear = document.createElement("button"); gear.id = "gear"; gear.textContent = "⚙";
+    const pn = document.createElement("div"); pn.id = "panel"; pn.className = "hide";
+    pn.innerHTML = `<h3>Ajustes del recorte</h3>
+      <label>Modo <select id="p_mode"><option value="">Normal</option><option value="verde">Verde</option><option value="transparente">Transparente</option></select></label>
+      <label>Umbral (más alto = recorta más cerca de la persona)<input type="range" id="p_thr" min="0.1" max="0.9" step="0.01"></label>
+      <label>Dureza del borde (más bajo = más nítido)<input type="range" id="p_soft" min="0.03" max="0.6" step="0.01"></label>
+      <label>Suavizar contorno (quita dientes y manchas)<input type="range" id="p_blur" min="0" max="12" step="0.5"></label>
+      <label>Estabilidad (más alto = menos parpadeo)<input type="range" id="p_stab" min="0" max="0.9" step="0.05"></label>
+      <label>Color del fondo<input type="color" id="p_color"></label>
+      <button id="p_reset">Restablecer</button>`;
+    $("viewStage").append(gear, pn);
+    gear.onclick = () => pn.classList.toggle("hide");
+    IDS.forEach(i => $p(i).oninput = e => { touch(); cfg[i] = +e.target.value; applyFilter(); save(); });
+    $p("color").oninput = e => { touch(); cfg.color = e.target.value; save(); };
+    $p("mode").onchange = e => { setMode(e.target.value); setDoc(roomRef, { key: norm(e.target.value) }, { merge: true }).catch(()=>{}); };
+    $p("reset").onclick = () => { Object.assign(cfg, DEF); applyFilter(); panelBusy = false; syncUI(); save(); };
+  }
+
+  onSnapshot(roomRef, s => {
+    const d = s.data() || {};
+    if (d.cfg) { Object.assign(cfg, d.cfg); applyFilter(); }
+    if (forced === null) setMode(d.key || "");
+    syncUI();
+  });
   if (forced !== null) setMode(forced);
-  else onSnapshot(doc(db, "rooms", room), s => setMode(s.data()?.key || ""));
+  syncUI();
 
   $("viewStage").addEventListener("dblclick", () => document.documentElement.requestFullscreen?.());
   addEventListener("beforeunload", () => deleteDoc(vRef).catch(()=>{}));
@@ -259,7 +317,7 @@ function startHost() {
   const preview = $("preview");
   let stream = null, facing = "environment", micOn = true, room = null, wake = null;
   const peers = new Map();
-  let unsubViewers = null;
+  let unsubViewers = null, unsubRoom = null;
   let out = null; // lo que se envía y se ve en la vista previa (cámara normal o recortada)
 
   // Modo de fondo que se aplica en OBS (el recorte lo hace el visor, no el teléfono)
@@ -276,11 +334,25 @@ function startHost() {
 
 
   const msg = t => $("msg").textContent = t;
-  const setBtns = on => { ["btnFlip","btnMic","btnFull","btnLand","btnKey","btnSound","btnStop"].forEach(i => $(i).disabled = !on); $("btnStart").disabled = on; };
+
+  // Sala fija: el nombre se guarda en el teléfono y el enlace no cambia entre sesiones
+  const cleanName = v => v.toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 30);
+  let saved = ""; try { saved = localStorage.getItem("roomName") || ""; } catch {}
+  $("roomName").value = saved || Math.random().toString(36).slice(2, 8);
+  const updateLink = () => {
+    const n = cleanName($("roomName").value) || "sala";
+    try { localStorage.setItem("roomName", n); } catch {}
+    $("viewerLink").textContent = location.origin + location.pathname + "?v=" + n;
+  };
+  $("roomName").oninput = () => { $("roomName").value = cleanName($("roomName").value); updateLink(); };
+  updateLink();
+  const setBtns = on => { ["btnFlip","btnMic","btnFull","btnKey","btnSound","btnStop"].forEach(i => $(i).disabled = !on); $("btnStart").disabled = on; };
+
+  const dims = () => innerWidth >= innerHeight ? { w: 1920, h: 1080 } : { w: 1080, h: 1920 };
 
   async function getStream() {
     return navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+      video: { facingMode: { ideal: facing }, width: { ideal: dims().w }, height: { ideal: dims().h }, frameRate: { ideal: 30 } },
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
     });
   }
@@ -296,17 +368,20 @@ function startHost() {
     setBtns(true);
     try { wake = await navigator.wakeLock?.request("screen"); } catch {}
 
-    room = Math.random().toString(36).slice(2, 8);
-    await setDoc(doc(db, "rooms", room), { created: serverTimestamp(), key: MODES[keyMode] });
-    const link = location.origin + location.pathname + "?v=" + room;
-    $("viewerLink").textContent = link;
-    $("linkBox").classList.remove("hide");
+    room = cleanName($("roomName").value) || "sala";
+    updateLink(); $("roomName").disabled = true;
+    await setDoc(doc(db, "rooms", room), { created: serverTimestamp() }, { merge: true });
+    unsubRoom = onSnapshot(doc(db, "rooms", room), s => {
+      keyMode = Math.max(0, MODES.indexOf(s.data()?.key || ""));
+      $("btnKey").textContent = "🟩 Fondo en OBS: " + MODE_TXT[keyMode];
+    });
     msg("Transmitiendo. Pega el enlace en OBS como “Fuente de navegador”.");
 
     unsubViewers = onSnapshot(collection(db, "rooms", room, "viewers"), snap => {
       snap.docChanges().forEach(ch => {
         if (ch.type === "added") answerViewer(ch.doc);
         if (ch.type === "removed") closePeer(ch.doc.id);
+        if (ch.type === "modified" && ch.doc.data().status) msg("OBS dice: " + ch.doc.data().status);
       });
     });
   };
@@ -363,18 +438,20 @@ function startHost() {
   addEventListener("resize", applyFit);
   document.addEventListener("fullscreenchange", applyFit);
 
-  // Poner en horizontal: pantalla completa + bloqueo de orientación (Android/Chrome)
-  $("btnLand").onclick = async () => {
-    const st = $("hostStage");
-    try { await st.requestFullscreen?.({ navigationUI: "hide" }); } catch {}
-    if (!document.fullscreenElement) (st.classList.add("full"), applyFit());
-    try {
-      await screen.orientation.lock("landscape");
-      msg("Modo horizontal activado. Para salir toca ⛶ o gira el teléfono.");
-    } catch {
-      msg("Tu teléfono no permite bloquear la orientación (iPhone). Desactiva el bloqueo de rotación y gira el teléfono a horizontal.");
-    }
+  // Al girar el teléfono, la captura cambia sola entre vertical y horizontal
+  let rotTimer;
+  const onRotate = () => {
+    clearTimeout(rotTimer);
+    rotTimer = setTimeout(async () => {
+      const t = stream?.getVideoTracks()[0]; if (!t) return;
+      const d = dims();
+      try { await t.applyConstraints({ width: { ideal: d.w }, height: { ideal: d.h } }); } catch {}
+      applyFit();
+    }, 350);
   };
+  addEventListener("resize", onRotate);
+  addEventListener("orientationchange", onRotate);
+  screen.orientation?.addEventListener?.("change", onRotate);
 
   $("btnKey").onclick = async () => {
     keyMode = (keyMode + 1) % 3;
@@ -416,17 +493,16 @@ function startHost() {
   };
 
   $("btnStop").onclick = async () => {
-    unsubViewers?.(); keyMode = 0; $("btnKey").textContent = "🟩 Fondo en OBS: Normal";
+    unsubViewers?.(); unsubRoom?.(); $("roomName").disabled = false;
     peers.forEach((_, id) => closePeer(id));
     stream?.getTracks().forEach(t => t.stop());
     preview.srcObject = null; preview.muted = true; $("btnSound").textContent = "🔈 Escuchar en el teléfono: OFF"; wake?.release?.(); exitFull();
     try {
       const vs = await getDocs(collection(db, "rooms", room, "viewers"));
       await Promise.all(vs.docs.map(d => deleteDoc(d.ref)));
-      await deleteDoc(doc(db, "rooms", room));
     } catch {}
     $("hostBadge").textContent = "Apagada"; $("hostBadge").classList.remove("live");
-    $("linkBox").classList.add("hide"); setBtns(false);
+    setBtns(false);
     msg("Transmisión detenida.");
   };
 }
