@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Cámara en vivo</title>
+<style>
+  :root { --bg:#0e0f13; --card:#1a1c23; --txt:#f2f3f5; --mut:#9aa0ac; --acc:#ff3b30; --ok:#30d158; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--txt); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  body { padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  .app { max-width:720px; margin:0 auto; padding:16px; display:flex; flex-direction:column; gap:12px; min-height:100%; }
+  h1 { font-size:1.2rem; margin:4px 0; }
+  .stage { position:relative; background:#000; border-radius:14px; overflow:hidden; aspect-ratio:16/9; }
+  .stage video { width:100%; height:100%; object-fit:contain; background:#000; }
+  .stage.full { position:fixed; inset:0; z-index:50; border-radius:0; aspect-ratio:auto; }
+  .badge { position:absolute; top:10px; left:10px; background:rgba(0,0,0,.6); padding:4px 10px; border-radius:99px; font-size:.8rem; }
+  .badge.live { background:var(--acc); font-weight:700; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  button { flex:1; min-width:120px; padding:14px; border:0; border-radius:12px; font-size:1rem; font-weight:600; background:var(--card); color:var(--txt); cursor:pointer; }
+  button.primary { background:var(--acc); }
+  button:disabled { opacity:.4; }
+  .card { background:var(--card); border-radius:12px; padding:12px; font-size:.9rem; color:var(--mut); word-break:break-all; }
+  .card b { color:var(--txt); }
+  select { width:100%; padding:12px; border-radius:12px; border:0; background:var(--card); color:var(--txt); font-size:1rem; }
+  .hide { display:none !important; }
+  /* Modo visor (OBS) */
+  body.viewer .app { max-width:none; padding:0; height:100vh; }
+  body.viewer .stage { border-radius:0; aspect-ratio:auto; flex:1; }
+  #unmute { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(0,0,0,.55); font-size:1.4rem; z-index:5; cursor:pointer; text-align:center; padding:20px; }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- ============ TRANSMISOR ============ -->
+  <div id="hostUI">
+    <h1>📡 Cámara en vivo</h1>
+    <div class="stage" id="hostStage">
+      <video id="preview" autoplay playsinline muted></video>
+      <span class="badge" id="hostBadge">Apagada</span>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="btnStart">▶ Iniciar cámara</button>
+      <button id="btnFlip" disabled>🔄 Cambiar cámara</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnMic" disabled>🎤 Micrófono: ON</button>
+      <button id="btnFull" disabled>⛶ Pantalla completa</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnSound" disabled>🔈 Escuchar en el teléfono: OFF</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnStop" disabled>⏹ Detener</button>
+    </div>
+    <div class="card hide" id="linkBox" style="margin-top:12px">
+      Enlace para OBS / otros dispositivos:<br>
+      <b id="viewerLink"></b>
+      <div class="row" style="margin-top:8px"><button id="btnCopy">📋 Copiar enlace</button></div>
+      <div style="margin-top:8px">Espectadores conectados: <b id="viewerCount">0</b></div>
+    </div>
+    <div class="card" id="msg" style="margin-top:12px">Pulsa “Iniciar cámara” y da permiso a cámara y micrófono.</div>
+  </div>
+
+  <!-- ============ VISOR ============ -->
+  <div class="stage hide" id="viewStage">
+    <video id="remote" autoplay playsinline></video>
+    <span class="badge" id="viewBadge">Conectando…</span>
+    <div id="unmute" class="hide">🔊 Toca para activar el sonido</div>
+  </div>
+</div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { getFirestore, doc, setDoc, updateDoc, deleteDoc, collection, addDoc, onSnapshot, getDocs, serverTimestamp }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+/* ================= CONFIGURACIÓN ================= */
+// 1) Config de Firebase (proyecto pantalla-71b50)
+const firebaseConfig = {
+  apiKey: "AIzaSyDH2dbFM2RnzyNmrabGgJxz_ZWcDOuUULM",
+  authDomain: "pantalla-71b50.firebaseapp.com",
+  projectId: "pantalla-71b50",
+  storageBucket: "pantalla-71b50.firebasestorage.app",
+  messagingSenderId: "481900526385",
+  appId: "1:481900526385:web:66a2662ad6b5bb4adf4e10"
+};
+// 2) Servidores ICE. Con datos móviles a veces hace falta un TURN; agrégalo aquí si no conecta.
+const ICE = { iceServers: [
+  { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }
+  // { urls: "turn:TU_SERVIDOR:3478", username: "usuario", credential: "clave" }
+]};
+/* ================================================== */
+
+const db = getFirestore(initializeApp(firebaseConfig));
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const roomFromUrl = params.get("v");
+
+if (roomFromUrl) startViewer(roomFromUrl); else startHost();
+
+/* ===================== VISOR ===================== */
+async function startViewer(room) {
+  document.body.classList.add("viewer");
+  $("hostUI").classList.add("hide");
+  $("viewStage").classList.remove("hide");
+  const video = $("remote");
+  const badge = $("viewBadge");
+  const hideBadge = params.get("badge") === "0";
+  if (hideBadge) badge.classList.add("hide");
+
+  const pc = new RTCPeerConnection(ICE);
+  pc.addTransceiver("video", { direction: "recvonly" });
+  pc.addTransceiver("audio", { direction: "recvonly" });
+  const stream = new MediaStream();
+  video.srcObject = stream;
+  pc.ontrack = e => { stream.addTrack(e.track); };
+
+  const vid = crypto.randomUUID();
+  const vRef = doc(db, "rooms", room, "viewers", vid);
+  const vCands = collection(vRef, "viewerCandidates");
+  const hCands = collection(vRef, "hostCandidates");
+
+  pc.onicecandidate = e => { if (e.candidate) addDoc(vCands, e.candidate.toJSON()); };
+  pc.onconnectionstatechange = () => {
+    const s = pc.connectionState;
+    badge.textContent = s === "connected" ? "🔴 EN VIVO" : s === "failed" || s === "disconnected" ? "Reconectando…" : "Conectando…";
+    badge.classList.toggle("live", s === "connected");
+    if (s === "failed" || s === "disconnected") setTimeout(() => location.reload(), 3000);
+  };
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await setDoc(vRef, { offer: { type: offer.type, sdp: offer.sdp }, created: serverTimestamp() });
+
+  onSnapshot(vRef, async snap => {
+    const d = snap.data();
+    if (d?.answer && !pc.currentRemoteDescription) await pc.setRemoteDescription(d.answer);
+  });
+  onSnapshot(hCands, snap => snap.docChanges().forEach(c => {
+    if (c.type === "added") pc.addIceCandidate(c.doc.data()).catch(()=>{});
+  }));
+
+  // Sonido: en OBS suele reproducirse solo; en un navegador normal pide un toque.
+  const wantMuted = params.get("mute") === "1";
+  video.muted = wantMuted;
+  try { await video.play(); } catch {
+    video.muted = true; await video.play().catch(()=>{});
+    if (!wantMuted) {
+      $("unmute").classList.remove("hide");
+      $("unmute").onclick = () => { video.muted = false; video.play(); $("unmute").classList.add("hide"); };
+    }
+  }
+  $("viewStage").addEventListener("dblclick", () => document.documentElement.requestFullscreen?.());
+  addEventListener("beforeunload", () => deleteDoc(vRef).catch(()=>{}));
+}
+
+/* ================== TRANSMISOR ================== */
+function startHost() {
+  const preview = $("preview");
+  let stream = null, facing = "environment", micOn = true, room = null, wake = null;
+  const peers = new Map();
+  let unsubViewers = null;
+
+  const msg = t => $("msg").textContent = t;
+  const setBtns = on => { ["btnFlip","btnMic","btnFull","btnSound","btnStop"].forEach(i => $(i).disabled = !on); $("btnStart").disabled = on; };
+
+  async function getStream() {
+    return navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+  }
+
+  $("btnStart").onclick = async () => {
+    try {
+      stream = await getStream();
+    } catch (e) { return msg("No se pudo acceder a la cámara/micrófono: " + e.message + " (la página debe abrirse con HTTPS)."); }
+    preview.srcObject = stream;
+    stream.getAudioTracks().forEach(t => t.enabled = micOn);
+    $("hostBadge").textContent = "🔴 EN VIVO"; $("hostBadge").classList.add("live");
+    setBtns(true);
+    try { wake = await navigator.wakeLock?.request("screen"); } catch {}
+
+    room = Math.random().toString(36).slice(2, 8);
+    await setDoc(doc(db, "rooms", room), { created: serverTimestamp() });
+    const link = location.origin + location.pathname + "?v=" + room;
+    $("viewerLink").textContent = link;
+    $("linkBox").classList.remove("hide");
+    msg("Transmitiendo. Pega el enlace en OBS como “Fuente de navegador”.");
+
+    unsubViewers = onSnapshot(collection(db, "rooms", room, "viewers"), snap => {
+      snap.docChanges().forEach(ch => {
+        if (ch.type === "added") answerViewer(ch.doc);
+        if (ch.type === "removed") closePeer(ch.doc.id);
+      });
+    });
+  };
+
+  async function answerViewer(vSnap) {
+    const id = vSnap.id, data = vSnap.data();
+    if (!data.offer || peers.has(id)) return;
+    const pc = new RTCPeerConnection(ICE);
+    peers.set(id, pc);
+    stream.getTracks().forEach(t => pc.addTrack(t, stream));
+    const vRef = vSnap.ref;
+    pc.onicecandidate = e => { if (e.candidate) addDoc(collection(vRef, "hostCandidates"), e.candidate.toJSON()); };
+    pc.onconnectionstatechange = () => {
+      if (["failed","closed"].includes(pc.connectionState)) closePeer(id);
+      $("viewerCount").textContent = [...peers.values()].filter(p => p.connectionState === "connected").length;
+    };
+    await pc.setRemoteDescription(data.offer);
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await updateDoc(vRef, { answer: { type: answer.type, sdp: answer.sdp } });
+    onSnapshot(collection(vRef, "viewerCandidates"), s => s.docChanges().forEach(c => {
+      if (c.type === "added") pc.addIceCandidate(c.doc.data()).catch(()=>{});
+    }));
+  }
+  function closePeer(id) { peers.get(id)?.close(); peers.delete(id); $("viewerCount").textContent = peers.size; }
+
+  $("btnFlip").onclick = async () => {
+    facing = facing === "environment" ? "user" : "environment";
+    stream.getVideoTracks().forEach(t => t.stop());
+    try {
+      const ns = await getStream();
+      const nv = ns.getVideoTracks()[0];
+      ns.getAudioTracks().forEach(t => t.stop()); // mantenemos el micrófono original
+      stream.getVideoTracks().forEach(t => stream.removeTrack(t));
+      stream.addTrack(nv);
+      peers.forEach(pc => pc.getSenders().find(s => s.track?.kind === "video")?.replaceTrack(nv));
+      preview.srcObject = stream;
+    } catch (e) { msg("No se pudo cambiar de cámara: " + e.message); }
+  };
+
+  $("btnMic").onclick = () => {
+    micOn = !micOn;
+    stream.getAudioTracks().forEach(t => t.enabled = micOn);
+    $("btnMic").textContent = "🎤 Micrófono: " + (micOn ? "ON" : "OFF");
+  };
+
+  // Escuchar el audio en el propio teléfono (usa audífonos para evitar eco)
+  $("btnSound").onclick = () => {
+    preview.muted = !preview.muted;
+    if (!preview.muted) preview.play().catch(()=>{});
+    $("btnSound").textContent = "🔈 Escuchar en el teléfono: " + (preview.muted ? "OFF" : "ON");
+    if (!preview.muted) msg("Sonido activado en el teléfono. Usa audífonos o se producirá eco/pitido.");
+  };
+
+  // Pantalla completa (con respaldo para iPhone)
+  $("btnFull").onclick = async () => {
+    const st = $("hostStage");
+    if (st.classList.contains("full")) return exitFull();
+    try { await st.requestFullscreen?.({ navigationUI: "hide" }); }
+    catch {}
+    if (!document.fullscreenElement) {
+      if (preview.webkitEnterFullscreen) { try { return preview.webkitEnterFullscreen(); } catch {} }
+      st.classList.add("full");
+    }
+    screen.orientation?.lock?.("landscape").catch(()=>{});
+  };
+  function exitFull() {
+    if (document.fullscreenElement) document.exitFullscreen();
+    $("hostStage").classList.remove("full");
+    screen.orientation?.unlock?.();
+  }
+  $("hostStage").addEventListener("dblclick", () => $("btnFull").click());
+
+  $("btnCopy").onclick = async () => {
+    await navigator.clipboard.writeText($("viewerLink").textContent);
+    $("btnCopy").textContent = "✅ Copiado"; setTimeout(() => $("btnCopy").textContent = "📋 Copiar enlace", 1500);
+  };
+
+  $("btnStop").onclick = async () => {
+    unsubViewers?.();
+    peers.forEach((_, id) => closePeer(id));
+    stream?.getTracks().forEach(t => t.stop());
+    preview.srcObject = null; preview.muted = true; $("btnSound").textContent = "🔈 Escuchar en el teléfono: OFF"; wake?.release?.(); exitFull();
+    try {
+      const vs = await getDocs(collection(db, "rooms", room, "viewers"));
+      await Promise.all(vs.docs.map(d => deleteDoc(d.ref)));
+      await deleteDoc(doc(db, "rooms", room));
+    } catch {}
+    $("hostBadge").textContent = "Apagada"; $("hostBadge").classList.remove("live");
+    $("linkBox").classList.add("hide"); setBtns(false);
+    msg("Transmisión detenida.");
+  };
+}
+</script>
+</body>
+</html>
