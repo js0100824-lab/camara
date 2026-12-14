@@ -195,19 +195,20 @@ async function startViewer(room) {
   const mc = document.createElement("canvas"), mctx = mc.getContext("2d");
   const bc = document.createElement("canvas"), bctx = bc.getContext("2d");
   const report = t => { badge.textContent = t; updateDoc(vRef, { status: t }).catch(()=>{}); };
-  const DEF = { thr: 0.5, soft: 0.2, blur: 3, stab: 0.35, color: "#00ff00" };
+  const DEF = { thr: 0.35, soft: 0.3, blur: 4, stab: 0.5, color: "#00ff00" };
   const cfg = { ...DEF };
   let errShown = false, okShown = false;
   const fc = document.createElement("canvas"), fctx = fc.getContext("2d", { willReadFrequently: true });
   let emptyN = 0, rawMode = false, seen = false, ticker = null;
   let cur = "", seg = null, img = null, prev = null, loading = false, lastCT = -1, lastRun = 0;
 
+  const HQ = params.get("calidad") === "alta";
   async function loadSeg() {
     if (seg) return;
     const V = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
     const { ImageSegmenter, FilesetResolver } = await import(V + "/vision_bundle.mjs");
     const fs = await FilesetResolver.forVisionTasks(V + "/wasm");
-    const o = d => ({ baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite", delegate: d },
+    const o = d => ({ baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/image_segmenter/" + (HQ ? "selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite" : "selfie_segmenter/float16/latest/selfie_segmenter.tflite"), delegate: d },
       runningMode: "VIDEO", outputConfidenceMasks: true, outputCategoryMask: false });
     seg = await ImageSegmenter.createFromOptions(fs, o("CPU"));
   }
@@ -231,7 +232,9 @@ async function startViewer(room) {
       try {
         seg.segmentForVideo(fc, performance.now(), r => {
           if (!r.confidenceMasks?.length) throw new Error("el modelo no devolvió máscara");
-          const m = r.confidenceMasks[r.confidenceMasks.length - 1], d = m.getAsFloat32Array();
+          const m = r.confidenceMasks[HQ ? 0 : r.confidenceMasks.length - 1];
+          let d = m.getAsFloat32Array();
+          if (HQ) d = d.map(x => 1 - x);   // en este modelo la máscara 0 es el fondo
           if (!img || mc.width !== m.width || mc.height !== m.height) {
             mc.width = m.width; mc.height = m.height; img = mctx.createImageData(m.width, m.height); prev = null;
           }
@@ -239,7 +242,7 @@ async function startViewer(room) {
           const px = img.data;
           let person = 0;
           for (let i = 0; i < d.length; i++) {
-            const v = prev[i] = prev[i] * cfg.stab + d[i] * (1 - cfg.stab);   // estabilidad
+            const v = prev[i] + (d[i] - prev[i]) * (d[i] > prev[i] ? 1 - cfg.stab * 0.4 : 1 - cfg.stab);   // estabilidad
             const j = i * 4; px[j] = px[j+1] = px[j+2] = 255; const a = Math.min(1, Math.max(0, (v - cfg.thr) / cfg.soft + 0.5));   // umbral y dureza del borde
             px[j+3] = a * 255; if (a > 0.5) person++;
           }
