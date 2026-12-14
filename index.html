@@ -193,6 +193,7 @@ async function startViewer(room) {
   video.after(cv);
   const cctx = cv.getContext("2d");
   const mc = document.createElement("canvas"), mctx = mc.getContext("2d");
+  const bc = document.createElement("canvas"), bctx = bc.getContext("2d");
   const report = t => { badge.textContent = t; updateDoc(vRef, { status: t }).catch(()=>{}); };
   const DEF = { thr: 0.5, soft: 0.2, blur: 3, stab: 0.35, color: "#00ff00" };
   const cfg = { ...DEF };
@@ -221,10 +222,10 @@ async function startViewer(room) {
     const fresh = video.currentTime !== lastCT || nowT - lastRun > 250;   // procesa solo cuadros nuevos (o al menos cada 250 ms)
     if (video.readyState >= 2 && video.videoWidth && fresh) {
       lastCT = video.currentTime; lastRun = nowT;
-      const w = video.videoWidth, h = video.videoHeight, sc = Math.min(1, 1920 / Math.max(w, h));
+      const w = video.videoWidth, h = video.videoHeight, sc = Math.min(1, 1280 / Math.max(w, h));
       const cw = Math.round(w * sc), ch = Math.round(h * sc);
       if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
-      const fs2 = Math.min(1, 512 / Math.max(w, h)), fw = Math.round(w * fs2), fh = Math.round(h * fs2);
+      const fs2 = Math.min(1, 256 / Math.max(w, h)), fw = Math.round(w * fs2), fh = Math.round(h * fs2);
       if (fc.width !== fw || fc.height !== fh) { fc.width = fw; fc.height = fh; }
       fctx.drawImage(video, 0, 0, fw, fh);
       try {
@@ -243,6 +244,10 @@ async function startViewer(room) {
             px[j+3] = a * 255; if (a > 0.5) person++;
           }
           mctx.putImageData(img, 0, 0);
+          if (bc.width !== mc.width || bc.height !== mc.height) { bc.width = mc.width; bc.height = mc.height; }
+          bctx.clearRect(0, 0, bc.width, bc.height);
+          bctx.filter = "blur(" + (cfg.blur * bc.width / cv.width) + "px)";
+          bctx.drawImage(mc, 0, 0);
           if (person > d.length * 0.01) seen = true;
           emptyN = seen ? 0 : emptyN + 1;   // si nunca detecta a nadie, no dejar la pantalla verde
         });
@@ -256,9 +261,7 @@ async function startViewer(room) {
         cctx.clearRect(0, 0, cv.width, cv.height);
         cctx.drawImage(video, 0, 0, cv.width, cv.height);
         cctx.globalCompositeOperation = "destination-in";
-        cctx.filter = "blur(" + cfg.blur + "px)";   // suaviza el contorno
-        cctx.drawImage(mc, 0, 0, cv.width, cv.height);
-        cctx.filter = "none";
+        cctx.drawImage(bc, 0, 0, cv.width, cv.height);
         if (cur === "verde") {
           cctx.globalCompositeOperation = "destination-over";
           cctx.fillStyle = cfg.color; cctx.fillRect(0, 0, cv.width, cv.height);
@@ -283,8 +286,9 @@ async function startViewer(room) {
       try { await loadSeg(); } catch (e) { console.error(e); report("Recorte: no cargó el modelo — " + (e.message || e)); cur = ""; loading = false; return; }
       loading = false;
       if (cur && !ticker) {   // reloj en un Worker: el navegador no lo frena al cambiar de página
-        ticker = new Worker(URL.createObjectURL(new Blob(["setInterval(()=>postMessage(0),33)"], { type: "text/javascript" })));
-        ticker.onmessage = loop;
+        ticker = new Worker(URL.createObjectURL(new Blob(["onmessage=()=>setTimeout(()=>postMessage(0),33)"], { type: "text/javascript" })));
+        ticker.onmessage = () => { const t = performance.now(); try { loop(); } finally { setTimeout(() => ticker.postMessage(0), Math.max(0, 8 - (performance.now() - t))); } };
+        ticker.postMessage(0);
       }
     }
   }
@@ -373,7 +377,7 @@ function startHost() {
   // Orientación: null = automática (según el teléfono); "h" / "v" = elegida con el botón
   let orient = null;
   const isLand = () => orient ? orient === "h" : innerWidth >= innerHeight;
-  const dims = () => isLand() ? { w: 1920, h: 1080 } : { w: 1080, h: 1920 };
+  const dims = () => isLand() ? { w: 1280, h: 720 } : { w: 720, h: 1280 };
   const paintOrient = () => {
     const land = isLand();
     $("hostStage").classList.toggle("portrait", !land);
