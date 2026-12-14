@@ -47,12 +47,12 @@
   #panel input[type=range] { width:100%; }
   /* Modo visor (OBS) */
   body.viewer .app { max-width:none; padding:0; height:100vh; }
-  body.viewer .stage { border-radius:0; aspect-ratio:auto; flex:1; }
+  body.viewer .stage { position:fixed; inset:0; width:100%; height:100%; max-height:none; border-radius:0; aspect-ratio:auto; }
+  body.viewer.llenar video, body.viewer.llenar canvas { object-fit:cover !important; }
   #unmute { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(0,0,0,.55); font-size:1.4rem; z-index:5; cursor:pointer; text-align:center; padding:20px; }
 </style>
 </head>
 <body>
-<svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="ac" color-interpolation-filters="sRGB"><feColorMatrix id="acm" type="matrix" values="1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 5 -2"/></filter></svg>
 <div class="app">
 
   <!-- ============ TRANSMISOR ============ -->
@@ -133,6 +133,7 @@ if (roomFromUrl) startViewer(roomFromUrl); else startHost();
 /* ===================== VISOR ===================== */
 async function startViewer(room) {
   document.body.classList.add("viewer");
+  if (params.get("fit") === "llenar") document.body.classList.add("llenar");
   $("hostUI").classList.add("hide");
   $("viewStage").classList.remove("hide");
   const video = $("remote");
@@ -157,7 +158,8 @@ async function startViewer(room) {
     const s = pc.connectionState;
     badge.textContent = s === "connected" ? "🔴 EN VIVO" : s === "failed" || s === "disconnected" ? "Reconectando…" : "Conectando…";
     badge.classList.toggle("live", s === "connected");
-    if (s === "failed" || s === "disconnected") setTimeout(() => location.reload(), 3000);
+    if (s === "failed") setTimeout(() => location.reload(), 3000);
+    if (s === "disconnected") setTimeout(() => { if (pc.connectionState !== "connected") location.reload(); }, 10000);
   };
 
   const offer = await pc.createOffer();
@@ -196,8 +198,8 @@ async function startViewer(room) {
   const cfg = { ...DEF };
   let errShown = false, okShown = false;
   const fc = document.createElement("canvas"), fctx = fc.getContext("2d", { willReadFrequently: true });
-  let emptyN = 0, rawMode = false;
-  let loopOn = false, cur = "", seg = null, img = null, prev = null, loading = false, lastCT = -1, lastRun = 0;
+  let emptyN = 0, rawMode = false, seen = false, ticker = null;
+  let cur = "", seg = null, img = null, prev = null, loading = false, lastCT = -1, lastRun = 0;
 
   async function loadSeg() {
     if (seg) return;
@@ -214,7 +216,7 @@ async function startViewer(room) {
   }
 
   function loop() {
-    if (!cur) { loopOn = false; return; }
+    if (!cur || !seg) return;
     const nowT = performance.now();
     const fresh = video.currentTime !== lastCT || nowT - lastRun > 250;   // procesa solo cuadros nuevos (o al menos cada 250 ms)
     if (video.readyState >= 2 && video.videoWidth && fresh) {
@@ -229,30 +231,32 @@ async function startViewer(room) {
         seg.segmentForVideo(fc, performance.now(), r => {
           if (!r.confidenceMasks?.length) throw new Error("el modelo no devolvió máscara");
           const m = r.confidenceMasks[r.confidenceMasks.length - 1], d = m.getAsFloat32Array();
-          let mx = 0; for (let i = 0; i < d.length; i += 7) if (d[i] > mx) mx = d[i];
-          emptyN = mx === 0 ? emptyN + 1 : 0;   // máscara exactamente en cero = el modelo no está viendo nada (típico de WebGL roto en OBS)
           if (!img || mc.width !== m.width || mc.height !== m.height) {
             mc.width = m.width; mc.height = m.height; img = mctx.createImageData(m.width, m.height); prev = null;
           }
           if (!prev) prev = new Float32Array(d.length);
           const px = img.data;
+          let person = 0;
           for (let i = 0; i < d.length; i++) {
             const v = prev[i] = prev[i] * cfg.stab + d[i] * (1 - cfg.stab);   // estabilidad
-            const j = i * 4; px[j] = px[j+1] = px[j+2] = 255; px[j+3] = v * 255;
+            const j = i * 4; px[j] = px[j+1] = px[j+2] = 255; const a = Math.min(1, Math.max(0, (v - cfg.thr) / cfg.soft + 0.5));   // umbral y dureza del borde
+            px[j+3] = a * 255; if (a > 0.5) person++;
           }
           mctx.putImageData(img, 0, 0);
+          if (person > d.length * 0.01) seen = true;
+          emptyN = seen ? 0 : emptyN + 1;   // si nunca detecta a nadie, no dejar la pantalla verde
         });
       } catch (e) { if (!errShown) { errShown = true; report("Recorte: error — " + (e.message || e)); } }
-      if (emptyN >= 30 && !rawMode) {
+      if (emptyN >= 90 && !rawMode) {
         rawMode = true; cv.style.display = "none"; video.style.opacity = 1;
-        report("Recorte no funciona en este navegador (máscara vacía). Mostrando video normal.");
+        report("Recorte no funciona en este navegador (no detecta a la persona). Mostrando video normal.");
       } else if (emptyN === 0 && rawMode) { rawMode = false; cv.style.display = "block"; video.style.opacity = 0.01; }
       if (img && !rawMode) {
         cctx.globalCompositeOperation = "source-over";
         cctx.clearRect(0, 0, cv.width, cv.height);
         cctx.drawImage(video, 0, 0, cv.width, cv.height);
         cctx.globalCompositeOperation = "destination-in";
-        cctx.filter = "blur(" + cfg.blur + "px) url(#ac)";   // suaviza el contorno y vuelve a endurecerlo
+        cctx.filter = "blur(" + cfg.blur + "px)";   // suaviza el contorno
         cctx.drawImage(mc, 0, 0, cv.width, cv.height);
         cctx.filter = "none";
         if (cur === "verde") {
@@ -264,7 +268,6 @@ async function startViewer(room) {
         if (!okShown) { okShown = true; report("Recorte activo (" + cur + ")"); }
       }
     }
-    requestAnimationFrame(loop);   // rAF en vez de requestVideoFrameCallback: en OBS ese callback deja de dispararse con el video oculto
   }
 
   async function setMode(m) {
@@ -279,19 +282,16 @@ async function startViewer(room) {
       report("Recorte: cargando modelo…");
       try { await loadSeg(); } catch (e) { console.error(e); report("Recorte: no cargó el modelo — " + (e.message || e)); cur = ""; loading = false; return; }
       loading = false;
-      if (cur && !loopOn) { loopOn = true; loop(); }
+      if (cur && !ticker) {   // reloj en un Worker: el navegador no lo frena al cambiar de página
+        ticker = new Worker(URL.createObjectURL(new Blob(["setInterval(()=>postMessage(0),33)"], { type: "text/javascript" })));
+        ticker.onmessage = loop;
+      }
     }
   }
   const roomRef = doc(db, "rooms", room);
   const forced = params.get("key");
   const inOBS = !!window.obsstudio && params.get("panel") !== "1";   // en OBS no se muestran ajustes ni etiqueta
   if (inOBS) badge.classList.add("hide");
-  const acm = document.getElementById("acm");
-  const applyFilter = () => {
-    const k = 1 / cfg.soft, o = (cfg.thr - cfg.soft / 2) / cfg.soft;
-    acm.setAttribute("values", "1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 " + k + " " + (-o));
-  };
-  applyFilter();
   const IDS = ["thr", "soft", "blur", "stab"];
   let panelBusy = false, busyT, saveT;
   const $p = i => document.getElementById("p_" + i);
@@ -315,15 +315,15 @@ async function startViewer(room) {
       <button id="p_reset">Restablecer</button>`;
     $("viewStage").append(gear, pn);
     gear.onclick = () => pn.classList.toggle("hide");
-    IDS.forEach(i => $p(i).oninput = e => { touch(); cfg[i] = +e.target.value; applyFilter(); save(); });
+    IDS.forEach(i => $p(i).oninput = e => { touch(); cfg[i] = +e.target.value; save(); });
     $p("color").oninput = e => { touch(); cfg.color = e.target.value; save(); };
     $p("mode").onchange = e => { setMode(e.target.value); setDoc(roomRef, { key: norm(e.target.value) }, { merge: true }).catch(()=>{}); };
-    $p("reset").onclick = () => { Object.assign(cfg, DEF); applyFilter(); panelBusy = false; syncUI(); save(); };
+    $p("reset").onclick = () => { Object.assign(cfg, DEF); panelBusy = false; syncUI(); save(); };
   }
 
   onSnapshot(roomRef, s => {
     const d = s.data() || {};
-    if (d.cfg) { Object.assign(cfg, d.cfg); applyFilter(); }
+    if (d.cfg) { Object.assign(cfg, d.cfg); }
     if (forced === null) setMode(d.key || "");
     syncUI();
   });
@@ -387,6 +387,26 @@ function startHost() {
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
     });
   }
+
+  // Al volver a la página: mantener pantalla activa y reabrir lo que el teléfono haya cortado
+  document.addEventListener("visibilitychange", async () => {
+    if (document.visibilityState !== "visible" || !stream || !$("btnStart").disabled) return;
+    try { wake = await navigator.wakeLock?.request("screen"); } catch {}
+    preview.play().catch(()=>{});
+    if (stream.getTracks().every(t => t.readyState === "live")) return;
+    try {
+      const ns = await getStream();
+      stream.getTracks().forEach(t => t.stop());
+      stream = ns;
+      ns.getAudioTracks().forEach(t => t.enabled = micOn);
+      out = new MediaStream(ns.getTracks());
+      preview.srcObject = out;
+      peers.forEach(pc => pc.getSenders().forEach(s => {
+        const n = ns.getTracks().find(t => t.kind === s.track?.kind);
+        if (n) s.replaceTrack(n);
+      }));
+    } catch (e) { msg("No se pudo recuperar la cámara: " + e.message); }
+  });
 
   $("btnStart").onclick = async () => {
     try {
